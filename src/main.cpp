@@ -4,10 +4,10 @@
 
 #include <Arduino.h>
 #include "app_data.h"
-#include "config.h"
 #include "network.h"
 #include "screens.h"
 #include "settings.h"
+#include "settings_ui.h"
 #include "touch.h"
 
 TFT_eSPI tft;
@@ -18,13 +18,8 @@ void setup() {
   tft.setRotation(1);   // landscape, 320x240
   startTouch();
   loadSettings();
-  startNetwork();
-
-  configTzTime(TZ_INFO, "pool.ntp.org", "time.google.com");
-  drawStatus("Syncing time...");
-  struct tm now;
-  getLocalTime(&now, 10000);  // wait up to 10 s for the first sync
   startDataTask();
+  startNetwork();
 }
 
 void loop() {
@@ -32,22 +27,29 @@ void loop() {
   static int screen = SCREEN_CLOCK;
   static bool full = true;
 
-  Gesture g = readGesture();
-  if (g == GESTURE_PREV || g == GESTURE_NEXT) {
-    screen = (screen + (g == GESTURE_NEXT ? 1 : -1) + SCREEN_COUNT) % SCREEN_COUNT;
-    full = true;
-  } else if (g == GESTURE_HOLD && screen == SCREEN_SETTINGS) {
-    runWifiSetup(true);
-    full = true;
+  int x, y;
+  bool pageWasOpen = settingsPageOpen();
+  if (readTap(x, y)) {
+    if (pageWasOpen) {
+      settingsPageTap(x, y);
+    } else if (screen != SCREEN_SETTINGS || !openSettingsPage(x, y)) {
+      screen = (screen + (x < 160 ? -1 : 1) + SCREEN_COUNT) % SCREEN_COUNT;
+      full = true;
+    }
   }
   handleNetwork();
 
-  struct tm now;
-  if (getLocalTime(&now, 0)) {
+  if (settingsPageOpen()) updateSettingsPage();
+  if (settingsPageOpen()) {
+    full = true;        // redraw the Settings screen once the page closes
+  } else {
+    time_t t = time(nullptr);
+    struct tm now;
+    localtime_r(&t, &now);
+    bool timeSet = now.tm_year > 120;   // starts in 1970 until the first sync
     copyData(data);
-    drawScreen((Screen)screen, data, getNetInfo(), now, full);
+    drawScreen((Screen)screen, data, getNetInfo(), now, timeSet, full);
     full = false;
   }
-  if (screen == SCREEN_SETTINGS) drawHoldProgress(holdPercent());
-  delay(20);
+  delay(settingsPageOpen() ? 5 : 20);
 }

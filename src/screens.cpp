@@ -1,16 +1,8 @@
 #include "screens.h"
 #include "config.h"
 
-#define COL_BG     TFT_BLACK
-#define COL_TIME   TFT_YELLOW
-#define COL_DATE   TFT_LIGHTGREY
-#define COL_TEMP   TFT_WHITE
-#define COL_DIM    0x8410        // mid grey
-#define COL_ACCENT TFT_CYAN
-#define COL_ALERT  0xD8A3        // red
-#define COL_CLEAR  0x2B0A        // muted green
-#define COL_NODATA 0x4208        // dark grey
-#define COL_ON     0x3DEB        // green
+#include "colours.h"
+#include "settings.h"
 
 static const int BODY_Y = 27;    // below the header
 
@@ -37,12 +29,20 @@ static void drawHeader(const char* title, uint16_t colour) {
   tft.setTextPadding(0);
 }
 
-static void drawHeaderTime(const struct tm& t) {
+// "--:--" until the clock is synced
+static void timeText(char (&buf)[6], const struct tm& t, bool timeSet) {
+  if (timeSet) strftime(buf, sizeof(buf), "%H:%M", &t);
+  else         strcpy(buf, "--:--");
+}
+
+static void drawHeaderTime(const struct tm& t, bool timeSet) {
   char buf[6];
-  strftime(buf, sizeof(buf), "%H:%M", &t);
+  timeText(buf, t, timeSet);
   tft.setTextColor(COL_TIME, COL_BG);
   tft.setTextDatum(TR_DATUM);
+  tft.setTextPadding(68);
   tft.drawString(buf, 314, 2, 4);
+  tft.setTextPadding(0);
 }
 
 static void drawUpdated(const char* hhmm) {
@@ -53,10 +53,12 @@ static void drawUpdated(const char* hhmm) {
   tft.drawString(buf, 316, 238, 1);
 }
 
+static const char* loadingText = "";       // why there is no data yet
+
 static void drawLoading() {
   tft.setTextColor(COL_DIM, COL_BG);
   tft.setTextDatum(MC_DATUM);
-  tft.drawString("Loading...", 160, 120, 4);
+  tft.drawString(loadingText, 160, 120, 4);
 }
 
 // ---- Clock + weather --------------------------------------------------------
@@ -85,9 +87,9 @@ static const char* weatherText(int code) {
   }
 }
 
-static void drawTime(const struct tm& t) {
+static void drawTime(const struct tm& t, bool timeSet) {
   char buf[6];
-  strftime(buf, sizeof(buf), "%H:%M", &t);
+  timeText(buf, t, timeSet);
   tft.setTextColor(COL_TIME, COL_BG);
   tft.setTextDatum(TC_DATUM);
   tft.setTextSize(2);                                  // 7-segment font, doubled
@@ -97,11 +99,12 @@ static void drawTime(const struct tm& t) {
   tft.setTextSize(1);
 }
 
-static void drawDate(const struct tm& t) {
+static void drawDate(const struct tm& t, bool timeSet) {
   char wday[12], month[12], buf[40];
   strftime(wday, sizeof(wday), "%A", &t);
   strftime(month, sizeof(month), "%B", &t);
   snprintf(buf, sizeof(buf), "%s, %d %s", wday, t.tm_mday, month);
+  if (!timeSet) strcpy(buf, "Waiting for time...");
 
   tft.fillRect(0, 104, 320, 28, COL_BG);
   tft.setTextColor(COL_DATE, COL_BG);
@@ -117,7 +120,7 @@ static void drawWeather(const AppData& d) {
 
   if (!d.version[SRC_WEATHER]) {
     tft.setTextColor(COL_DIM, COL_BG);
-    tft.drawString("Loading weather...", 12, 175, 4);
+    tft.drawString(loadingText, 12, 175, 4);
     return;
   }
   const Weather& weather = d.weather;
@@ -150,11 +153,11 @@ static void drawWeather(const AppData& d) {
   drawUpdated(d.updated[SRC_WEATHER]);
 }
 
-static void clockScreen(const AppData& d, const struct tm& now, bool full, bool newMinute) {
+static void clockScreen(const AppData& d, const struct tm& now, bool timeSet, bool full, bool newMinute) {
   static uint32_t shown;
   static int lastDay;
-  if (full || newMinute) drawTime(now);
-  if (full || now.tm_yday != lastDay) { lastDay = now.tm_yday; drawDate(now); }
+  if (full || newMinute) drawTime(now, timeSet);
+  if (full || now.tm_yday != lastDay) { lastDay = now.tm_yday; drawDate(now, timeSet); }
   if (full || d.version[SRC_WEATHER] != shown) { shown = d.version[SRC_WEATHER]; drawWeather(d); }
 }
 
@@ -188,7 +191,7 @@ static void alertScreen(const AppData& d, bool full) {
   shownFresh = fresh;
 
   RegionState kyiv = fresh ? d.alerts.region[REGION_KYIV] : REGION_UNKNOWN;
-  if (!shown)                     drawHeader("Loading alerts...", COL_DIM);
+  if (!shown)                     drawHeader(loadingText, COL_DIM);
   else if (!fresh)                drawHeader("No fresh data", TFT_ORANGE);
   else if (kyiv == REGION_ALERT)  drawHeader("Kyiv: ALERT", TFT_RED);
   else if (kyiv == REGION_CLEAR)  drawHeader("Kyiv: no alert", COL_ON);
@@ -242,7 +245,7 @@ static void drawTimeline(const OutageDay& day, int minute) {
   tft.drawFastVLine(nx, y, h, TFT_WHITE);
 }
 
-static void outageScreen(const AppData& d, const struct tm& now, bool full, bool newMinute) {
+static void outageScreen(const AppData& d, const struct tm& now, bool timeSet, bool full, bool newMinute) {
   static uint32_t shown;
   static int target;            // minutes from today's midnight, -1 = no switch known
   bool changed = full || shown != d.version[SRC_OUTAGE];
@@ -251,7 +254,7 @@ static void outageScreen(const AppData& d, const struct tm& now, bool full, bool
     shown = d.version[SRC_OUTAGE];
     target = -1;
     tft.fillRect(0, BODY_Y, 320, 203, COL_BG);
-    if (!shown) { drawHeader("Power", COL_DATE); drawLoading(); return; }
+    if (!shown || !timeSet) { drawHeader("Power", COL_DATE); drawLoading(); return; }
     if (!d.outage.group[0] || !d.outage.found) {
       char msg[40] = "Outage group is not set";
       if (d.outage.group[0]) snprintf(msg, sizeof(msg), "Group %s not found", d.outage.group);
@@ -260,7 +263,7 @@ static void outageScreen(const AppData& d, const struct tm& now, bool full, bool
       tft.setTextColor(TFT_ORANGE, COL_BG);
       tft.drawString(msg, 160, 95, 4);
       tft.setTextColor(COL_DATE, COL_BG);
-      tft.drawString("Set it at http://" HOSTNAME ".local", 160, 130, 2);
+      tft.drawString("Set it on the Settings screen", 160, 130, 2);
       return;
     }
     char title[24];
@@ -368,52 +371,51 @@ static void ratesScreen(const AppData& d, bool full) {
 }
 
 // ---- Settings ---------------------------------------------------------------
-static void drawRow(const char* label, const char* value, int y) {
-  tft.setTextDatum(TL_DATUM);
-  tft.setTextColor(COL_DIM, COL_BG);
-  tft.drawString(label, 12, y, 2);
-  tft.setTextColor(COL_TEMP, COL_BG);
-  tft.drawString(value, 90, y, 2);
+static void drawSettingsRow(const char* label, const char* value, int y) {
+  tft.fillRect(8, y, 304, ROW_H, COL_KEY);
+  tft.setTextDatum(ML_DATUM);
+  tft.setTextColor(COL_TEMP, COL_KEY);
+  int x = 18 + tft.drawString(label, 18, y + ROW_H / 2 + 1, 4) + 12;
+  tft.setTextDatum(MR_DATUM);
+  tft.setTextColor(COL_ACCENT, COL_KEY);
+  tft.drawString(">", 304, y + ROW_H / 2 + 1, 4);
+  char buf[40];
+  strlcpy(buf, value, sizeof(buf));
+  while (buf[0] && tft.textWidth(buf, 2) > 284 - x) buf[strlen(buf) - 1] = 0;
+  tft.drawString(buf, 284, y + ROW_H / 2, 2);
 }
 
-static void settingsScreen(const AppData& d, const NetInfo& net, bool full, bool newMinute) {
+static void settingsScreen(const NetInfo& net, bool full, bool newMinute) {
   static bool connected;
-  static uint32_t shown;
-  if (!full && !newMinute && connected == net.connected && shown == d.version[SRC_OUTAGE]) return;
+  if (!full && !newMinute && connected == net.connected) return;
   connected = net.connected;
-  shown = d.version[SRC_OUTAGE];
   if (full) drawHeader("Settings", COL_DATE);
-  tft.fillRect(0, BODY_Y, 320, 203, COL_BG);
 
-  char buf[32];
-  drawRow("Wi-Fi", net.connected ? net.ssid : "Not connected", 42);
-  snprintf(buf, sizeof(buf), "%d dBm", net.rssi);
-  drawRow("Signal", net.connected ? buf : "-", 64);
-  drawRow("Address", net.connected ? net.ip : "-", 86);
-  drawRow("Group", d.outage.group[0] ? d.outage.group : "Not set", 108);
-  tft.drawFastHLine(10, 136, 300, COL_NODATA);
+  Settings s = getSettings();
+  char buf[48];
+  drawSettingsRow("Wi-Fi", net.connected ? net.ssid : net.saved ? "Not connected" : "Not set", WIFI_ROW_Y);
+  if (s.group[0]) snprintf(buf, sizeof(buf), "%s %s", PROVIDERS[s.provider].name, s.group);
+  else            strcpy(buf, "Not set");
+  drawSettingsRow("Outages", buf, OUTAGE_ROW_Y);
 
-  tft.setTextDatum(TC_DATUM);
+  tft.fillRect(0, 134, 320, 40, COL_BG);
+  if (net.connected) {
+    tft.setTextDatum(TC_DATUM);
+    tft.setTextColor(COL_DIM, COL_BG);
+    snprintf(buf, sizeof(buf), "Address %s, signal %d dBm", net.ip, net.rssi);
+    tft.drawString(buf, 160, 136, 2);
+    tft.drawString("Outage group also at http://" HOSTNAME ".local", 160, 154, 2);
+  }
   tft.setTextColor(COL_DATE, COL_BG);
-  tft.drawString("Change the outage group in a browser:", 160, 146, 2);
-  tft.setTextColor(COL_ACCENT, COL_BG);
-  tft.drawString("http://" HOSTNAME ".local", 160, 164, 4);
-  tft.setTextColor(COL_DATE, COL_BG);
-  tft.drawString("Hold here for 2 seconds to change Wi-Fi", 160, 202, 2);
+  tft.setTextDatum(TL_DATUM);
+  tft.drawString("< Previous", 18, 194, 4);
+  tft.setTextDatum(TR_DATUM);
+  tft.drawString("Next >", 302, 194, 4);
 }
 
-void drawHoldProgress(int percent) {
-  static int shown = 0;
-  if (percent == shown) return;
-  shown = percent;
-  int w = percent * 2;
-  tft.fillRect(60, 222, w, 5, COL_ACCENT);
-  tft.fillRect(60 + w, 222, 200 - w, 5, COL_BG);
-}
-
-void drawWifiSetup(const char* ap, const char* pass, const char* ip, int savedCount) {
+void drawPhoneSetup(const char* ap, const char* pass, const char* ip) {
   tft.fillScreen(COL_BG);
-  drawHeader("Wi-Fi setup", COL_TIME);
+  drawHeader("Phone setup", COL_TIME);
   tft.setTextDatum(TL_DATUM);
   tft.setTextColor(COL_DATE, COL_BG);
   tft.drawString("1. Join this Wi-Fi on your phone:", 12, 38, 2);
@@ -422,31 +424,47 @@ void drawWifiSetup(const char* ap, const char* pass, const char* ip, int savedCo
   tft.setTextColor(COL_ACCENT, COL_BG);
   tft.drawString(ap, 12, 56, 4);
   tft.drawString(pass, 90, 84, 4);
-  char buf[64];
+  char buf[32];
   snprintf(buf, sizeof(buf), "http://%s", ip);
   tft.drawString(buf, 12, 144, 4);
   tft.setTextColor(COL_DIM, COL_BG);
-  if (savedCount) {
-    snprintf(buf, sizeof(buf), "Also retrying saved networks (%d)", savedCount);
-    tft.drawString(buf, 12, 186, 2);
-  }
-  tft.drawString("Tap to cancel and restart", 12, 210, 2);
+  tft.drawString("Tap to cancel", 12, 210, 2);
 }
 
 // ---- Dispatcher -------------------------------------------------------------
-void drawScreen(Screen s, const AppData& d, const NetInfo& net, const struct tm& now, bool full) {
+void drawScreen(Screen s, const AppData& d, const NetInfo& net, const struct tm& now, bool timeSet, bool full) {
   static int lastMinute = -1;
-  bool newMinute = now.tm_min != lastMinute;
-  lastMinute = now.tm_min;
+  static bool lastTimeSet = false, lastConnected = false;
+  static const char* lastLoading = "";
+  bool newMinute = timeSet && now.tm_min != lastMinute;
+  if (timeSet) lastMinute = now.tm_min;
+
+  loadingText = !net.saved     ? "Set up Wi-Fi in Settings"
+              : !net.connected ? "Waiting for Wi-Fi..."
+                               : "Loading...";
+  // Screens still without data show the new reason
+  static const int SOURCE[SCREEN_COUNT] = {SRC_WEATHER, SRC_ALERTS, SRC_OUTAGE, SRC_RATES, -1};
+  if (loadingText != lastLoading && SOURCE[s] >= 0 && !d.version[SOURCE[s]]) full = true;
+  if (timeSet != lastTimeSet) full = true;
+  lastLoading = loadingText;
+  lastTimeSet = timeSet;
 
   if (full) { tft.fillScreen(COL_BG); drawDots(s); }
-  if (s != SCREEN_CLOCK && (full || newMinute)) drawHeaderTime(now);
+  if (full || net.connected != lastConnected) {
+    lastConnected = net.connected;
+    tft.setTextColor(TFT_ORANGE, COL_BG);
+    tft.setTextDatum(BL_DATUM);
+    tft.setTextPadding(60);
+    tft.drawString(net.connected ? "" : "no Wi-Fi", 4, 239, 1);
+    tft.setTextPadding(0);
+  }
+  if (s != SCREEN_CLOCK && (full || newMinute)) drawHeaderTime(now, timeSet);
   switch (s) {
-    case SCREEN_CLOCK:  clockScreen(d, now, full, newMinute); break;
-    case SCREEN_ALERTS: alertScreen(d, full); break;
-    case SCREEN_OUTAGE: outageScreen(d, now, full, newMinute); break;
-    case SCREEN_RATES:  ratesScreen(d, full); break;
-    case SCREEN_SETTINGS: settingsScreen(d, net, full, newMinute); break;
+    case SCREEN_CLOCK:    clockScreen(d, now, timeSet, full, newMinute); break;
+    case SCREEN_ALERTS:   alertScreen(d, full); break;
+    case SCREEN_OUTAGE:   outageScreen(d, now, timeSet, full, newMinute); break;
+    case SCREEN_RATES:    ratesScreen(d, full); break;
+    case SCREEN_SETTINGS: settingsScreen(net, full, newMinute); break;
     default: break;
   }
 }

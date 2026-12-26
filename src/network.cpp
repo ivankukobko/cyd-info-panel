@@ -11,6 +11,7 @@
 
 static WebServer server(80);
 static bool   setupMode = false;   // true while the board runs its own network
+static bool   setupDone = false;   // the phone page saved a network
 static String networkOptions;      // <option> list from the last scan
 
 // ---- Web page ---------------------------------------------------------------
@@ -64,7 +65,7 @@ static void handleRoot() {
     b += "</select><label for=g>Outage group, for example 12.1</label>"
          "<input id=g name=group required inputmode=decimal pattern='[0-9]{1,2}[.][0-9]' value=\"" +
          escapeHtml(s.group) + "\"><button>Save</button></form>"
-         "<p>To change Wi-Fi, open the Settings screen on the device and hold it for 2 seconds.</p>";
+         "<p>To change Wi-Fi, use the Settings screen on the device.</p>";
   }
   sendPage(200, b);
 }
@@ -94,10 +95,9 @@ static void handleWifi() {
     sendPage(400, "<p>Check the name and password. Passwords have 8 to 63 characters.</p><p><a href=/>Back</a></p>");
     return;
   }
-  sendPage(200, "<p>Saved. The device restarts and joins the network now. "
-                "If that fails, " SETUP_AP " opens again.</p>");
-  delay(1000);                     // let the page reach the phone
-  ESP.restart();
+  sendPage(200, "<p>Saved. The device joins the network now. Its Settings screen "
+                "shows whether that worked.</p>");
+  setupDone = true;
 }
 
 static void handleForget() {
@@ -132,10 +132,15 @@ static JoinState joinState = JOIN_IDLE;
 static SavedNetwork candidates[MAX_NETWORKS];
 static int candidateCount, candidateNow;
 static uint32_t tryStart;
+static volatile bool gotIp = false;    // set by the Wi-Fi event, so an old connection never counts
+static bool paused = false;            // the Wi-Fi settings page is in charge
+static ConnectResult result = CONNECT_FAILED;
+static bool userTry = false;           // trying what the user just entered
 
 static void tryCandidate() {
   Serial.printf("Joining %s\n", candidates[candidateNow].ssid);
   WiFi.disconnect();
+  gotIp = false;
   WiFi.begin(candidates[candidateNow].ssid, candidates[candidateNow].pass);
   tryStart = millis();
   joinState = JOIN_TRYING;
@@ -171,22 +176,125 @@ static void stepJoining() {        // back to JOIN_IDLE when connected or out of
     if (candidateCount) tryCandidate();
     else                joinState = JOIN_IDLE;
   } else if (joinState == JOIN_TRYING) {
-    if (WiFi.status() == WL_CONNECTED) joinState = JOIN_IDLE;
-    else if (millis() - tryStart > 12000) {
-      if (++candidateNow < candidateCount) tryCandidate();
-      else { WiFi.disconnect(); joinState = JOIN_IDLE; }
+    if (gotIp && WiFi.status() == WL_CONNECTED) {
+      joinState = JOIN_IDLE;
+      if (userTry) {
+        saveWifi(candidates[0].ssid, candidates[0].pass);
+        result = CONNECT_OK;
+        userTry = false;
+      }
+    } else if (millis() - tryStart > 12000) {
+      if (++candidateNow < candidateCount) { tryCandidate(); return; }
+      WiFi.disconnect();
+      joinState = JOIN_IDLE;
+      if (userTry) { result = CONNECT_FAILED; userTry = false; }
     }
   }
 }
 
 static void startHomeServices() {
+  configTzTime(TZ_INFO, "pool.ntp.org", "time.google.com");
   MDNS.end();
   MDNS.begin(HOSTNAME);
   startServer();
   Serial.printf("Wi-Fi connected, IP %s\n", WiFi.localIP().toString().c_str());
 }
 
-void runWifiSetup(bool userAsked) {
+void startNetwork() {
+  WiFi.persistent(false);          // we keep the credentials ourselves
+  WiFi.setAutoReconnect(false);    // and choose the network ourselves
+  WiFi.setHostname(HOSTNAME);
+  WiFi.onEvent([](arduino_event_id_t) { gotIp = true; }, ARDUINO_EVENT_WIFI_STA_GOT_IP);
+  WiFi.mode(WIFI_STA);
+  startJoining();
+}
+
+void handleNetwork() {
+  static bool wasConnected = false;
+  static uint32_t idleSince = 0;
+  stepJoining();
+  bool connected = joinState == JOIN_IDLE && WiFi.status() == WL_CONNECTED;
+  if (connected && !wasConnected) startHomeServices();
+  if (!connected && wasConnected) Serial.println("Wi-Fi lost");
+  wasConnected = connected;
+  if (connected) server.handleClient();
+  if (connected || paused || joinState != JOIN_IDLE) idleSince = millis();
+  else if (millis() - idleSince > 5000) { idleSince = millis(); startJoining(); }
+}
+
+NetInfo getNetInfo() {
+  NetInfo n = {};
+  n.saved = getSettings().netCount > 0;
+  n.connected = joinState != JOIN_TRYING && WiFi.status() == WL_CONNECTED;
+  if (n.connected) {
+    n.rssi = WiFi.RSSI();
+    strlcpy(n.ssid, WiFi.SSID().c_str(), sizeof(n.ssid));
+    strlcpy(n.ip, WiFi.localIP().toString().c_str(), sizeof(n.ip));
+  }
+  return n;
+}
+
+// ---- Wi-Fi settings page ----------------------------------------------------
+void startNetworkList() {
+  paused = true;
+  if (joinState != JOIN_IDLE) stopJoining();   // keeps a working connection
+  WiFi.scanDelete();
+  WiFi.scanNetworks(true);
+}
+
+int readNetworkList(NetworkItem* items) {
+  int found = WiFi.scanComplete();
+  if (found == WIFI_SCAN_RUNNING) return -1;
+  Settings s = getSettings();
+  int n = 0;
+  // The driver sorts by signal, so the first copy of a name is the strongest
+  for (int i = 0; i < found && n < MAX_ITEMS - MAX_NETWORKS; i++) {
+    String name = WiFi.SSID(i);
+    bool skip = name.isEmpty();
+    for (int k = 0; k < n; k++) skip |= name == items[k].ssid;
+    if (skip) continue;
+    NetworkItem& item = items[n++];
+    strlcpy(item.ssid, name.c_str(), sizeof(item.ssid));
+    item.rssi = WiFi.RSSI(i);
+    item.open = WiFi.encryptionType(i) == WIFI_AUTH_OPEN;
+    item.saved = false;
+  }
+  WiFi.scanDelete();
+  for (int i = 0; i < s.netCount; i++) {
+    int k = 0;
+    while (k < n && strcmp(items[k].ssid, s.nets[i].ssid)) k++;
+    if (k == n) {
+      n++;
+      strlcpy(items[k].ssid, s.nets[i].ssid, sizeof(items[k].ssid));
+      items[k].rssi = 0;
+      items[k].open = false;
+    }
+    items[k].saved = true;
+  }
+  return n;
+}
+
+void endNetworkList() {
+  paused = false;
+  if (joinState == JOIN_IDLE) WiFi.scanDelete();
+}
+
+void connectTo(const char* ssid, const char* pass) {
+  stopJoining();
+  candidates[0] = {};
+  strlcpy(candidates[0].ssid, ssid, sizeof(candidates[0].ssid));
+  strlcpy(candidates[0].pass, pass, sizeof(candidates[0].pass));
+  candidateCount = 1;
+  candidateNow = 0;
+  userTry = true;
+  result = CONNECT_BUSY;
+  tryCandidate();
+}
+
+ConnectResult connectResult() { return result; }
+
+// ---- Phone setup ------------------------------------------------------------
+void runPhoneSetup() {
   static char pass[9] = "";        // new for every boot, shown only on the display
   if (!pass[0]) snprintf(pass, sizeof(pass), "%08u", (unsigned)(esp_random() % 100000000));
 
@@ -203,75 +311,25 @@ void runWifiSetup(bool userAsked) {
   DNSServer dns;
   dns.start(53, "*", WiFi.softAPIP());
   setupMode = true;
+  setupDone = false;
   startServer();
-  drawWifiSetup(SETUP_AP, pass, WiFi.softAPIP().toString().c_str(), getSettings().netCount);
-  Serial.println("Wi-Fi setup open");
+  drawPhoneSetup(SETUP_AP, pass, WiFi.softAPIP().toString().c_str());
+  Serial.println("Phone setup open");
 
-  // Keep trying the saved networks too: after a blackout the router starts slower than
-  // we do. Joining disturbs the setup network, so only while no phone is using it.
-  uint32_t waitMs = userAsked ? 5 * 60 * 1000 : 20 * 1000, last = millis();
-  for (;;) {
+  uint32_t last = millis();
+  int x, y;
+  while (!setupDone && !readTap(x, y) && millis() - last < 5 * 60 * 1000) {
     dns.processNextRequest();
     server.handleClient();
-    stepJoining();
-    if (WiFi.status() == WL_CONNECTED) break;
-    Gesture g = readGesture();
-    if (g == GESTURE_PREV || g == GESTURE_NEXT) ESP.restart();   // tap = cancel
-    if (WiFi.softAPgetStationNum() > 0) {
-      if (joinState != JOIN_IDLE) stopJoining();
-      last = millis();
-    } else if (joinState != JOIN_IDLE) {
-      last = millis();
-    } else if (millis() - last > waitMs) {
-      waitMs = 20 * 1000;
-      startJoining();
-    }
+    if (WiFi.softAPgetStationNum() > 0) last = millis();
     delay(5);
   }
-  joinState = JOIN_IDLE;
+  if (setupDone) delay(1000);      // let the page reach the phone
 
   dns.stop();
+  server.stop();
   WiFi.softAPdisconnect(true);
   WiFi.mode(WIFI_STA);
   setupMode = false;
-  startHomeServices();
-}
-
-void startNetwork() {
-  WiFi.persistent(false);          // we keep the credentials ourselves
-  WiFi.setAutoReconnect(false);    // and choose the network ourselves
-  WiFi.setHostname(HOSTNAME);
-  WiFi.mode(WIFI_STA);
-  drawStatus("Connecting to Wi-Fi...");
   startJoining();
-  while (joinState != JOIN_IDLE) { stepJoining(); delay(20); }
-  if (WiFi.status() == WL_CONNECTED) startHomeServices();
-  else                               runWifiSetup(false);
-}
-
-void handleNetwork() {
-  static bool wasConnected = true;
-  static uint32_t lastTry = 0;
-  server.handleClient();
-  stepJoining();
-  bool connected = WiFi.status() == WL_CONNECTED;
-  if (connected && !wasConnected) startHomeServices();
-  if (!connected && wasConnected) { Serial.println("Wi-Fi lost"); lastTry = millis() - 12000; }
-  wasConnected = connected;
-  if (connected || joinState != JOIN_IDLE) {
-    if (!connected) lastTry = millis();
-  } else if (millis() - lastTry > 15000) {
-    startJoining();
-  }
-}
-
-NetInfo getNetInfo() {
-  NetInfo n = {};
-  n.connected = WiFi.status() == WL_CONNECTED;
-  if (n.connected) {
-    n.rssi = WiFi.RSSI();
-    strlcpy(n.ssid, WiFi.SSID().c_str(), sizeof(n.ssid));
-    strlcpy(n.ip, WiFi.localIP().toString().c_str(), sizeof(n.ip));
-  }
-  return n;
 }
