@@ -35,3 +35,8 @@ The upload port in `platformio.ini` is set for macOS with the WCH CH34x driver.
 - Outages: [Yasno](https://yasno.com.ua/)
 - Rates: [National Bank of Ukraine](https://bank.gov.ua/) and [Monobank](https://api.monobank.ua/)
 - Map: geoBoundaries / OpenStreetMap contributors, ODbL 1.0
+
+## Licence
+
+Code: [MIT](LICENSE). The map data in `src/ukraine_map.h` stays under
+[ODbL 1.0](https://opendatacommons.org/licenses/odbl/1-0/).
